@@ -60,6 +60,34 @@ describe.skipIf(!testUrl)("deadline-driven retention", () => {
     }
   });
 
+  test("batches span runs and take the earliest deadlines first", async () => {
+    await insertRun("batch-oldest", "scheduled", "completed", "50 minutes");
+    await insertRun("batch-middle", "scheduled", "completed", "40 minutes");
+    await insertRun("batch-newest", "scheduled", "completed", "30 minutes");
+    for (const runId of ["batch-oldest", "batch-middle", "batch-newest"]) {
+      await insertChunk(runId, false);
+      await insertChunk(runId, true);
+    }
+
+    await expect(pruneExpiredStreamChunks(pool, { batchSize: 2, maxBatches: 1 })).resolves.toEqual({
+      deletedRows: 2,
+      batches: 1,
+      hitBatchLimit: true,
+      lockAcquired: true,
+    });
+    expect(await chunkKinds("batch-oldest")).toEqual([true]);
+    expect(await chunkKinds("batch-middle")).toEqual([true]);
+    expect(await chunkKinds("batch-newest")).toEqual([false, true]);
+
+    await expect(pruneExpiredStreamChunks(pool, { batchSize: 2, maxBatches: 1 })).resolves.toEqual({
+      deletedRows: 1,
+      batches: 1,
+      hitBatchLimit: false,
+      lockAcquired: true,
+    });
+    expect(await chunkKinds("batch-newest")).toEqual([true]);
+  });
+
   test("an active descendant protects its terminal lineage", async () => {
     await insertRun("active-root", "scheduled", "completed", "2 days");
     await insertRun("active-child", "scheduled", "running", "2 days", "active-root");

@@ -3,6 +3,14 @@ import { resolveRunRetentionClass, type RunRetentionClass } from "./run-retentio
 import { assertValidTenantId } from "./tenant.js";
 
 /** A session-level lock keeps independently scheduled sweepers from piling up. */
+
+// Both stream sweeps start from the eligible runs, walked in deadline order
+// through a `workflow_runs` index, and look up each run's chunks through
+// `(tenant_id, run_id)`. Almost every chunk is non-EOF, so `eof = false` cannot
+// narrow a scan of the chunks table, and a plain join lets the planner hash-join
+// the whole tenant partition on every pass. The `limit` inside the lateral
+// subquery is deliberate: it keeps Postgres from flattening the subquery back
+// into that join.
 const STREAM_RETENTION_LOCK_KEY = 0x65_76_72_74; // "evrt"
 const RUN_RETENTION_LOCK_KEY = 0x65_76_72_72; // "evrr"
 
@@ -72,12 +80,16 @@ export async function pruneTerminalStreamChunks(
       const result = await client.query(
         `with victims as (
            select chunks.tableoid, chunks.ctid
-             from workflow.workflow_stream_chunks as chunks
-             join workflow.workflow_runs as runs
-               on runs.tenant_id = chunks.tenant_id
-              and runs.id = chunks.run_id
-            where chunks.eof = false
-              and runs.status in ('completed', 'failed', 'cancelled')
+             from workflow.workflow_runs as runs
+            cross join lateral (
+              select candidate.tableoid, candidate.ctid
+                from workflow.workflow_stream_chunks as candidate
+               where candidate.tenant_id = runs.tenant_id
+                 and candidate.run_id = runs.id
+                 and candidate.eof = false
+               limit $2
+            ) as chunks
+            where runs.status in ('completed', 'failed', 'cancelled')
               and coalesce(runs.completed_at, runs.updated_at)
                     < now() - ($1::bigint * interval '1 millisecond')
               and not exists (
@@ -102,10 +114,7 @@ export async function pruneTerminalStreamChunks(
                    and owners.retention_root_run_id = runs.retention_root_run_id
                    and capabilities.token_retention_until > now()
               )
-            order by coalesce(runs.completed_at, runs.updated_at),
-                     chunks.tenant_id,
-                     chunks.stream_id,
-                     chunks.id
+            order by coalesce(runs.completed_at, runs.updated_at), runs.tenant_id, runs.id
             limit $2
          )
          delete from workflow.workflow_stream_chunks as chunks
@@ -167,12 +176,16 @@ export async function pruneExpiredStreamChunks(
       const result = await client.query(
         `with victims as (
            select chunks.tableoid, chunks.ctid
-             from workflow.workflow_stream_chunks as chunks
-             join workflow.workflow_runs as runs
-               on runs.tenant_id = chunks.tenant_id
-              and runs.id = chunks.run_id
-            where chunks.eof = false
-              and runs.status in ('completed', 'failed', 'cancelled')
+             from workflow.workflow_runs as runs
+            cross join lateral (
+              select candidate.tableoid, candidate.ctid
+                from workflow.workflow_stream_chunks as candidate
+               where candidate.tenant_id = runs.tenant_id
+                 and candidate.run_id = runs.id
+                 and candidate.eof = false
+               limit $1
+            ) as chunks
+            where runs.status in ('completed', 'failed', 'cancelled')
               and runs.expire_after is not null
               and runs.expire_after <= now()
               and not exists (
@@ -197,10 +210,7 @@ export async function pruneExpiredStreamChunks(
                    and owners.retention_root_run_id = runs.retention_root_run_id
                    and capabilities.token_retention_until > now()
               )
-            order by runs.expire_after,
-                     chunks.tenant_id,
-                     chunks.stream_id,
-                     chunks.id
+            order by runs.expire_after, runs.tenant_id, runs.id
             limit $1
          )
          delete from workflow.workflow_stream_chunks as chunks
